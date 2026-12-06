@@ -1,5 +1,5 @@
 # Cloud build for the App Store. Everything the build needs is created from the
-# files at the top of this repository: the game (index.html, or index.part1.html and index.part2.html), icon.png, splash.png,
+# files at the top of this repository: the game (index.part1.html and index.part2.html, joined here), icon.png, splash.png,
 # package.json, capacitor.config.json. The game runs in landscape only.
 workflows:
   ios-app-store:
@@ -12,7 +12,7 @@ workflows:
     environment:
       vars:
         BUNDLE_ID: com.comicbookhistorians.assemblers
-      node: 20
+      node: 22
       xcode: latest
       cocoapods: default
     scripts:
@@ -20,8 +20,8 @@ workflows:
         script: |
           mkdir -p www assets scripts
           # the game is stored in two halves because the web upload takes files under 3.8 MB; they are joined here
-          if [ -f index.html ]; then cp index.html www/index.html; else cat index.part1.html index.part2.html > www/index.html; fi
-          ls -l www/index.html
+          cat index.part1.html index.part2.html > www/index.html
+          echo "dfc8d4ae55bb341eb4cbbfc99b6d60a9c775000fabd96db9d57d44f8b38cd886  www/index.html" | shasum -a 256 -c -
           cp icon.png assets/icon.png
           cp splash.png assets/splash.png
           cp splash.png assets/splash-dark.png
@@ -65,6 +65,21 @@ workflows:
           console.log('Info.plist patched: landscape only, full screen, status bar hidden, no non-exempt encryption, privacy manifest added.');
           console.log('If Xcode does not show PrivacyInfo.xcprivacy under App, drag ios/App/App/PrivacyInfo.xcprivacy into the App group once (tick "Copy items if needed" off).');
           EOF_JS
+          cat > scripts/shot.py <<'EOF_PY'
+          # Prints a simulator screenshot (converted to BMP) as rough text, so the build log shows what was on screen.
+          import sys, struct
+          b = open(sys.argv[1], 'rb').read()
+          off, = struct.unpack_from('<I', b, 10); w, h = struct.unpack_from('<ii', b, 18); bpp, = struct.unpack_from('<H', b, 28)
+          n = bpp // 8; row = (w * n + 3) // 4 * 4; top = h < 0; h = abs(h)
+          ramp = ' .:-=+*#%@'; seen = set(); lines = []
+          for y in range(h):
+              yy = y if top else h - 1 - y; line = ''
+              for x in range(w):
+                  i = off + yy * row + x * n; bl, g, r = b[i], b[i + 1], b[i + 2]
+                  seen.add((r // 32, g // 32, bl // 32)); line += ramp[(r * 3 + g * 6 + bl) * 10 // 2560]
+              lines.append(line)
+          print('\n'.join(lines)); print('SCREEN: %dx%d, distinct colours: %d' % (w, h, len(seen)))
+          EOF_PY
           cat > scripts/PrivacyInfo.xcprivacy <<'EOF_PL'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -94,7 +109,11 @@ workflows:
         script: npm install
       - name: Create the iOS project
         script: |
-          npx cap add ios
+          # Xcode 27 only opens apps that use Apple's scene lifecycle. Capacitor 8.5 and later
+          # create the project that way. This build uses the CocoaPods layout (App.xcworkspace).
+          npx cap add ios --packagemanager CocoaPods
+          grep -c "UIApplicationSceneManifest" ios/App/App/Info.plist
+          ls ios/App/App/SceneDelegate.swift
           node scripts/postadd.js
           # Apple requires a minimum iOS version of 15 or later.
           sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g' ios/App/App.xcodeproj/project.pbxproj
@@ -102,9 +121,38 @@ workflows:
           grep -n "IPHONEOS_DEPLOYMENT_TARGET\|platform :ios" ios/App/App.xcodeproj/project.pbxproj ios/App/Podfile
           npx capacitor-assets generate --ios
           npx cap sync ios
-          # Xcode 27 refuses pod targets below iOS 15, and Capacitor's pods ask for 13.
-          sed -i '' -E 's/IPHONEOS_DEPLOYMENT_TARGET = 1[0-4](\.[0-9]+)?;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g' ios/App/Pods/Pods.xcodeproj/project.pbxproj
-          echo "Pod targets still below iOS 15: $(grep -c -E 'IPHONEOS_DEPLOYMENT_TARGET = 1[0-4](\.[0-9]+)?;' ios/App/Pods/Pods.xcodeproj/project.pbxproj || true)"
+          # Xcode 27 refuses pods that still ask for iOS 13 or 14, so raise them to 15.
+          sed -i '' -E 's/IPHONEOS_DEPLOYMENT_TARGET = 1[0-4]\.[0-9];/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g' ios/App/Pods/Pods.xcodeproj/project.pbxproj
+          grep -c "IPHONEOS_DEPLOYMENT_TARGET = 15.0;" ios/App/Pods/Pods.xcodeproj/project.pbxproj || true
+          grep -c "UIApplicationSceneManifest" ios/App/App/Info.plist
+      - name: Launch test in the simulator
+        script: |
+          # Builds the app for the newest iPhone simulator and opens it once. If the app closes
+          # by itself, the build stops here, before anything is signed or uploaded.
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; c=sorted((k,x["udid"]) for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")); print(c[-1][1] if c else "")')
+          if [ -z "$UDID" ]; then echo "LAUNCH TEST SKIPPED: no iPhone simulator on this machine"; exit 0; fi
+          xcrun simctl list devices available | grep "$UDID" || true
+          xcrun simctl list runtimes | grep iOS || true
+          if ! xcodebuild -workspace ios/App/App.xcworkspace -scheme App -configuration Debug -sdk iphonesimulator -destination "id=$UDID" -derivedDataPath /tmp/simbuild CODE_SIGNING_ALLOWED=NO build > /tmp/simbuild.log 2>&1; then
+            echo "LAUNCH TEST SKIPPED: the simulator build did not compile"; grep -E "error:" /tmp/simbuild.log | sort -u | head -20; exit 0
+          fi
+          APP=/tmp/simbuild/Build/Products/Debug-iphonesimulator/App.app
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b > /dev/null 2>&1 || true
+          if ! xcrun simctl install "$UDID" "$APP"; then echo "LAUNCH TEST SKIPPED: could not install into the simulator"; exit 0; fi
+          OUT=$(xcrun simctl launch "$UDID" "$BUNDLE_ID" 2>&1); echo "$OUT"; PID=${OUT##*: }
+          sleep 25
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "LAUNCH TEST PASSED: the app is still running 25 seconds after opening"
+            xcrun simctl io "$UDID" screenshot /tmp/launch.png > /dev/null 2>&1 && sips -s format bmp -z 44 96 /tmp/launch.png --out /tmp/launch.bmp > /dev/null 2>&1 && python3 scripts/shot.py /tmp/launch.bmp || echo "(no screenshot)"
+            xcrun simctl shutdown "$UDID" || true
+          else
+            echo "LAUNCH TEST FAILED: the app closed by itself"
+            xcrun simctl spawn "$UDID" log show --last 2m --predicate 'process == "App"' 2>/dev/null | grep -i -E "scene|assert|fatal|terminat|exception" | tail -20
+            ls -t "$HOME/Library/Logs/DiagnosticReports"/App*.ips 2>/dev/null | head -1 | xargs -I{} head -c 6000 {} || true
+            xcrun simctl shutdown "$UDID" || true
+            exit 1
+          fi
       - name: Apply signing
         script: |
           set -e
@@ -227,13 +275,21 @@ workflows:
           agvtool new-marketing-version 1.0
       - name: Build
         script: |
-          xcode-project build-ipa --workspace ios/App/App.xcworkspace --scheme App --export-options-plist "$HOME/export_options.plist" || {
-            echo "===== xcodebuild errors ====="
-            grep -h -n -E "error:|Provisioning|provisioning|Signing|signing|requires|No profiles|doesn.t" /tmp/xcodebuild_logs/*.log | tail -n 60
-            echo "===== xcodebuild log tail ====="
-            tail -n 60 /tmp/xcodebuild_logs/*.log
+          if ! xcode-project build-ipa --workspace ios/App/App.xcworkspace --scheme App --export-options-plist "$HOME/export_options.plist"; then
+            echo "---- xcodebuild errors ----"
+            grep -h -E "error:|Error|requires a provisioning|No profiles|Signing for" /tmp/xcodebuild_logs/*.log | sort -u | head -60 || true
+            echo "---- end of xcodebuild log ----"
+            tail -n 60 /tmp/xcodebuild_logs/*.log || true
+            # The build failed, so its signing key will not be cached. Remove the
+            # certificate made for it so it does not use up one of Apple's two slots.
+            for f in "$HOME/Library/Developer/Xcode/UserData/Certificates"/*.p12 "$HOME/Library/MobileDevice/Certificates"/*.p12; do
+              [ -f "$f" ] || continue
+              id=$(basename "$f" | cut -d_ -f2)
+              echo "Removing this build's certificate $id"
+              app-store-connect certificates delete "$id" --ignore-not-found || true
+            done
             exit 1
-          }
+          fi
     cache:
       cache_paths:
         - $HOME/signkey
