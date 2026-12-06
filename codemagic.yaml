@@ -135,16 +135,26 @@ workflows:
               app-store-connect profiles delete "$id" --ignore-not-found || true
             done
           fi
-          if ! app-store-connect fetch-signing-files "$BUNDLE_ID" \
-            --type IOS_APP_STORE \
-            --create \
-            --certificate-key=@file:"$KEY"; then
-            echo ""
-            echo "Could not create the certificate or profile."
-            echo "If Apple said you already have a current Distribution certificate, open"
-            echo "https://developer.apple.com/account/resources/certificates/list and revoke the"
-            echo "Distribution certificates, then start the build again."
-            exit 1
+          fetch() {
+            app-store-connect fetch-signing-files "$BUNDLE_ID" \
+              --type IOS_APP_STORE \
+              --create \
+              --certificate-key=@file:"$KEY"
+          }
+          if ! fetch; then
+            echo "Apple refused a new certificate. Revoking the old Distribution certificates and trying once more."
+            IDS=$(app-store-connect certificates list --type DISTRIBUTION IOS_DISTRIBUTION --json 2>/dev/null | python3 -c 'import json,sys; [print(c["id"]) for c in json.load(sys.stdin)]' || true)
+            for id in $IDS; do
+              echo "Revoking certificate $id"
+              app-store-connect certificates delete "$id" --ignore-not-found || echo "Could not revoke $id"
+            done
+            if ! fetch; then
+              echo ""
+              echo "Could not create the certificate or profile."
+              echo "Open https://developer.apple.com/account/resources/certificates/list,"
+              echo "revoke the Distribution certificates, then start the build again."
+              exit 1
+            fi
           fi
           keychain initialize
           keychain add-certificates
