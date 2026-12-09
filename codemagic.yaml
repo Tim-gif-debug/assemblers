@@ -21,7 +21,7 @@ workflows:
           mkdir -p www assets scripts
           # the game is stored in two halves because the web upload takes files under 3.8 MB; they are joined here
           cat index.part1.html index.part2.html index.part3.html index.part4.html > www/index.html
-          echo "1668acdd376d7f07458a47d74cddab31299e0d6f1604d07f14eb1534e9ac9233  www/index.html" | shasum -a 256 -c -
+          echo "609c6bde549b0ce993525a8f4df98463d6d250fc18916834a46ab957d0a5fa99  www/index.html" | shasum -a 256 -c -
           cp icon.png assets/icon.png
           cp splash.png assets/splash.png
           cp splash.png assets/splash-dark.png
